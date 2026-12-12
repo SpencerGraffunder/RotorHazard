@@ -1,0 +1,232 @@
+name: Upstream release sync
+# Keeps this fork current with upstream RELEASES: cherry-picks the fork's own
+# commits onto the latest upstream release tag, builds, publishes a release
+# tagged with the upstream tag name, then fast-forwards the default branch.
+# Conflicts and build failures become issues instead of dead ends.
+
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: 'Upstream release tag to sync (default: latest non-draft, non-prerelease)'
+        required: false
+        default: ''
+        type: string
+      use_branch:
+        description: 'Pre-resolved branch to build/release instead of cherry-picking (e.g. sync/v1.2.3-resolved)'
+        required: false
+        default: ''
+        type: string
+      dry_run:
+        description: 'Resolve and build, but do not push, tag, or release'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  issues: write
+  actions: write
+
+concurrency:
+  group: upstream-release-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    env:
+      UPSTREAM_URL: https://github.com/RotorHazard/RotorHazard.git
+      UPSTREAM_BRANCH: main
+      IN_TAG: ${{ github.event.inputs.upstream_tag }}
+      IN_BRANCH: ${{ github.event.inputs.use_branch }}
+      IN_DRY: ${{ github.event.inputs.dry_run }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_TOKEN || secrets.GITHUB_TOKEN }}
+
+      - name: Sync onto upstream release
+        id: sync
+        run: |
+          set -uo pipefail
+          git config rerere.enabled true
+          git config user.name "upstream-release-sync"
+          git config user.email "actions@github.com"
+          DEF=$(gh api "repos/$GITHUB_REPOSITORY" --jq .default_branch)
+          OLD=$(git rev-parse "origin/$DEF")
+          git remote add upstream "$UPSTREAM_URL" >/dev/null
+          git fetch -q --force --tags upstream
+          UP_OWNER="${UPSTREAM_URL#https://github.com/}"; UP_OWNER="${UP_OWNER%.git}"
+          MODE="${UPSTREAM_MODE:-release}"
+          TAG="$IN_TAG"
+          if [ -z "$TAG" ] && [ "$MODE" = "branch" ]; then
+            # no-release upstream: track its default branch; skip if fork already contains it
+            if git merge-base --is-ancestor "upstream/$UPSTREAM_BRANCH" "origin/$DEF" 2>/dev/null; then
+              echo "::notice::Fork already contains upstream/$UPSTREAM_BRANCH - nothing to sync"
+              echo "STATE=uptodate" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            TAG="upstream-$(date -u +%Y%m%d)-$(git rev-parse --short "upstream/$UPSTREAM_BRANCH")"
+          fi
+          if [ -z "$TAG" ]; then
+            TAG=$(gh api "repos/$UP_OWNER/releases/latest" --jq '.tag_name // empty' 2>/dev/null || true)
+            case "$TAG" in *\{*) TAG="";; esac
+          fi
+          echo "TAG=$TAG" >> "$GITHUB_OUTPUT"
+          if [ -z "$TAG" ]; then
+            echo "::notice::Upstream has no published releases - nothing to sync"
+            echo "STATE=no-releases" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json tagName >/dev/null 2>&1; then
+            echo "::notice::Fork already has release $TAG - nothing to do"
+            echo "STATE=already" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -n "$IN_BRANCH" ]; then
+            git fetch -q origin "$IN_BRANCH"
+            git checkout -q -B sync-run "origin/$IN_BRANCH"
+            echo "STATE=use-branch" >> "$GITHUB_OUTPUT"
+            echo "BUILD=true" >> "$GITHUB_OUTPUT"
+            if [ "$IN_DRY" != "true" ]; then echo "PUBLISH=true" >> "$GITHUB_OUTPUT"; fi
+            exit 0
+          fi
+          if [ "$MODE" != "branch" ] && ! git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            echo "::error::tag $TAG not found in $UPSTREAM_URL"
+            echo "STATE=bad-tag" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+          if [ "$MODE" = "branch" ]; then
+            git checkout -q -B "sync/$TAG" "upstream/$UPSTREAM_BRANCH"
+          else
+            git checkout -q -B "sync/$TAG" "refs/tags/$TAG"
+          fi
+          PICKS=$(git rev-list --reverse --no-merges "origin/$DEF" --not --remotes=upstream)
+          NP=$(echo "$PICKS" | grep -c . || true)
+          echo "Replaying $NP fork patch commit(s) onto $TAG"
+          for p in $PICKS; do
+            if ! git cherry-pick --empty=drop -x "$p" >/dev/null 2>&1; then
+              PC=$(git log -1 --format="%h %s" "$p")
+              FC=$(git diff --name-only --diff-filter=U | tr "\n" ",")
+              FC="${FC%,}"
+              git cherry-pick --abort
+              gh label create upstream-sync-conflict --color ffffff --force -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 || true
+              TITLE="Upstream sync conflict: $TAG"
+              BODY="Automatic sync of upstream release \`$TAG\` onto this fork hit a cherry-pick conflict.
+
+              - Conflicted patch: \`$PC\`
+              - Conflicting files: $FC
+
+              Repro:
+              \`\`\`
+              git clone https://github.com/$GITHUB_REPOSITORY.git && cd ${GITHUB_REPOSITORY#*/}
+              git remote add upstream $UPSTREAM_URL && git fetch --tags upstream
+              git checkout -B sync/$TAG refs/tags/$TAG
+              git rev-list --reverse --no-merges origin/$DEF --not --remotes=upstream
+              git cherry-pick --empty=drop -x <sha>...
+              \`\`\`
+
+              Resolve on a branch (e.g. \`sync/$TAG-resolved\`), then run the \"Upstream release sync\" workflow with \`use_branch\` set to it."
+              EX=$(gh issue list -R "$GITHUB_REPOSITORY" -s open --label upstream-sync-conflict --search "$TITLE in:title" --json number --jq ".[0].number // \"\"" 2>/dev/null || echo "")
+              if [ -n "$EX" ]; then gh issue comment "$EX" -b "$BODY" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 || true; else gh issue create -R "$GITHUB_REPOSITORY" -t "$TITLE" -b "$BODY" -l upstream-sync-conflict >/dev/null 2>&1 || gh issue create -R "$GITHUB_REPOSITORY" -t "$TITLE" -b "$BODY" >/dev/null 2>&1 || echo "::warning::could not file sync issue"; fi
+              echo "STATE=conflict" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+          WT=$(git diff --name-only "refs/tags/$TAG..HEAD" | grep "^\.github/workflows/" | tr "\n" " " || true)
+          if [ -n "$WT" ]; then
+            echo "::notice::Sync range touches workflow files ($WT) - GITHUB_TOKEN may refuse these pushes; add a SYNC_TOKEN PAT (repo+workflow) if a push fails"
+          fi
+          if [ "$IN_DRY" != "true" ]; then
+            git push -q -f origin "HEAD:refs/heads/sync/$TAG"
+          fi
+          echo "STATE=synced" >> "$GITHUB_OUTPUT"
+          echo "BUILD=true" >> "$GITHUB_OUTPUT"
+          if [ "$IN_DRY" != "true" ]; then echo "PUBLISH=true" >> "$GITHUB_OUTPUT"; fi
+
+      # ---- build gate (this repo is a Python server app) ----------------
+      # The cheap, dependency-free gate: byte-compile every server/test/tool
+      # module. The repo's pinned 2021 requirement set (Flask 1.1, Werkzeug 1.0,
+      # SQLAlchemy 1.3, RPi.GPIO) does not install on a modern runner Python, so
+      # no dependency-based build or test suite is attempted here -- a
+      # dependency install that flakes would file spurious build-failure issues.
+      - name: Build
+        if: steps.sync.outputs.BUILD == 'true'
+        run: |
+          set -uo pipefail
+          mkdir -p release-assets
+          python3 -m compileall -q src tools
+
+      - name: Test
+        if: steps.sync.outputs.BUILD == 'true'
+        run: |
+          set -uo pipefail
+          python3 -m compileall -q src/tests
+      # -------------------------------------------------------------------
+
+      - name: Publish release and update default branch
+        if: steps.sync.outputs.PUBLISH == 'true'
+        env:
+          TAG: ${{ steps.sync.outputs.TAG }}
+        run: |
+          set -uo pipefail
+          DEF=$(gh api "repos/$GITHUB_REPOSITORY" --jq .default_branch)
+          OLD=$(git rev-parse "origin/$DEF")
+          HEAD_SHA=$(git rev-parse HEAD)
+          UP_OWNER="${UPSTREAM_URL#https://github.com/}"; UP_OWNER="${UP_OWNER%.git}"
+          gh api "repos/$UP_OWNER/releases/tags/$TAG" --jq ".body // \"\"" > /tmp/up-notes.md 2>/dev/null || echo "" > /tmp/up-notes.md
+          {
+            cat /tmp/up-notes.md
+            echo
+            echo "## Fork patches included in this build"
+            git log --oneline --no-merges "refs/tags/$TAG..$HEAD_SHA" | sed "s/^/- /"
+          } > /tmp/release-notes.md
+          git push -q origin "HEAD:refs/tags/$TAG"
+          git push -q origin "$OLD:refs/tags/pre-sync/$TAG" || echo "::warning::backup tag pre-sync/$TAG push failed"
+          shopt -s nullglob
+          ASSETS=(release-assets/*)
+          if [ "${#ASSETS[@]}" -gt 0 ]; then
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" --target "$HEAD_SHA" --title "Upstream $TAG + fork patches" --notes-file /tmp/release-notes.md "${ASSETS[@]}"
+          else
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" --target "$HEAD_SHA" --title "Upstream $TAG + fork patches" --notes-file /tmp/release-notes.md
+          fi
+          if [ "$HEAD_SHA" != "$OLD" ]; then
+            git push -q -f --force-with-lease="refs/heads/$DEF:$OLD" origin "HEAD:refs/heads/$DEF"
+          fi
+
+      - name: Report build failure
+        if: failure() && steps.sync.outcome == 'success'
+        env:
+          TITLE: "Upstream sync build failure: ${{ steps.sync.outputs.TAG }}"
+          RUN_URL: "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+        run: |
+          set -uo pipefail
+          gh label create upstream-sync-build-failure --color ffffff --force -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 || true
+          BODY="The upstream sync build/test gate failed for \`$TITLE\`.
+
+          Run: $RUN_URL
+
+          Diagnose on the sync branch (\`sync/${{ steps.sync.outputs.TAG }}\` or the branch used by the run), push a fix as \`<branch>-resolved\`, and re-dispatch this workflow with \`use_branch\` set."
+          EX=$(gh issue list -R "$GITHUB_REPOSITORY" -s open --label upstream-sync-build-failure --search "$TITLE in:title" --json number --jq ".[0].number // \"\"" 2>/dev/null || echo "")
+          if [ -n "$EX" ]; then gh issue comment "$EX" -b "$BODY" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 || true; else gh issue create -R "$GITHUB_REPOSITORY" -t "$TITLE" -b "$BODY" -l upstream-sync-build-failure >/dev/null 2>&1 || gh issue create -R "$GITHUB_REPOSITORY" -t "$TITLE" -b "$BODY" >/dev/null 2>&1 || echo "::warning::could not file issue"; fi
+
+      - name: Report sync failure
+        if: failure() && steps.sync.outcome == 'failure'
+        env:
+          TITLE: "Upstream sync failure: ${{ steps.sync.outputs.TAG }}"
+          RUN_URL: "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+        run: |
+          set -uo pipefail
+          gh label create upstream-sync-build-failure --color ffffff --force -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 || true
+          BODY="The upstream sync could not run for \`$TITLE\` (see the Sync step log).
+
+          Run: $RUN_URL"
+          EX=$(gh issue list -R "$GITHUB_REPOSITORY" -s open --label upstream-sync-build-failure --search "$TITLE in:title" --json number --jq ".[0].number // \"\"" 2>/dev/null || echo "")
+          if [ -n "$EX" ]; then gh issue comment "$EX" -b "$BODY" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 || true; else gh issue create -R "$GITHUB_REPOSITORY" -t "$TITLE" -b "$BODY" -l upstream-sync-build-failure >/dev/null 2>&1 || gh issue create -R "$GITHUB_REPOSITORY" -t "$TITLE" -b "$BODY" >/dev/null 2>&1 || echo "::warning::could not file issue"; fi
+
